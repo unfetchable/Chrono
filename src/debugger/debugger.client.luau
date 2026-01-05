@@ -16,7 +16,7 @@ Iris.Init()
 
 Iris:Connect(function()
 	if Iris.Window({ "Replication Debug" }) then
-		if Iris.Button({ "🔄 Refresh" }).clicked then
+		if Iris.Button({ "Refresh" }).clicked then
 			networkIds = GetAllNetworkIds()
 		end
 
@@ -36,8 +36,8 @@ Iris:Connect(function()
 				Iris.Separator()
 
 				if latencyInfo then
-					local latencyLabel = if latencyInfo.averageLatency > 0.2 then "🔴" else "🟢"
-					local deviationLabel = if latencyInfo.deviation > 0.05 then "🔴" else "🟢"
+					local latencyLabel = if latencyInfo.averageLatency > 0.2 then "[HIGH]" else "[OK]"
+					local deviationLabel = if latencyInfo.deviation > 0.05 then "[HIGH]" else "[OK]"
 
 					Iris.Text({ `{latencyLabel} Client1 -> Server -> Client2 Latency: {latencyInfo.averageLatency}` })
 					Iris.Text({ `{deviationLabel} Deviation: {latencyInfo.deviation}` })
@@ -48,19 +48,24 @@ Iris:Connect(function()
 				end
 
 				Iris.Separator()
-				Iris.Text({ "📦 Snapshot Cache:" })
+				Iris.Text({ "Snapshot Cache:" })
 
-				for i, snapshot in idMap[id].snapshot.cache do
-					local snapshotText = Iris.State("")
+				local entry = idMap[id]
+				if not entry or not entry.snapshot then
+					Iris.Text({ "No snapshot data available" })
+				else
+					for i, snapshot in entry.snapshot.cache do
+						local snapshotText = Iris.State("")
 
-					Iris.Text({ snapshotText:get() })
+						Iris.Text({ snapshotText:get() })
 
-					task.defer(function()
-						local position = if snapshot.CFrame
-							then `({snapshot.CFrame.Position.X}, {snapshot.CFrame.Position.Y}, {snapshot.CFrame.Position.Z})`
-							else "❌ nil"
-						snapshotText:set(`{i}: {snapshot.timeStamp} - Position {position}`)
-					end)
+						task.defer(function()
+							local position = if snapshot.CFrame
+								then `({snapshot.CFrame.Position.X}, {snapshot.CFrame.Position.Y}, {snapshot.CFrame.Position.Z})`
+								else "[nil]"
+							snapshotText:set(`{i}: {snapshot.timeStamp} - Position {position}`)
+						end)
+					end
 				end
 			end
 

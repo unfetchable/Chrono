@@ -9,13 +9,15 @@ local InterpolationBuffer = require(script.Parent.interpolationBuffer)
 local ClientRig = require(ReplicatedStorage.Shared.rigs.createCharacter)
 local Networkables = require(ReplicatedStorage.Shared.makeNetworkable)
 
-local idMap = {} :: {
-	[number]: {
-		snapshot: Snapshots.SnapshotInstance,
-		character: Model,
-		lastCFrame: CFrame?,
-	},
+export type PlayerEntry = {
+	snapshot: Snapshots.SnapshotInstance,
+	character: Model?,
+	customRig: Model?,
+	lastCFrame: CFrame?,
 }
+
+local idMap = {} :: { [number]: PlayerEntry }
+local playerIdMap = {} :: { [Player]: number }
 
 local player = Players.LocalPlayer
 local initializedPlayers = {} :: { [Player]: boolean }
@@ -27,132 +29,276 @@ local bufferTracker = InterpolationBuffer(Config.MIN_BUFFER, Config.MAX_BUFFER, 
 local networkedCFrame = nil
 local playerNetworkId = 300
 
+-- Handle tick rate changes from server
 Events.TickRateChanged.On(function(data)
 	playerTickRates[data.id] = data.tickRate
 end)
 
+-- Handle incoming CFrame data from server
 Events.ServerReplicateCFrame.On(function(serverData)
-	local clientLastTicks = serverData.timeStamps
-	for id, serverTime in clientLastTicks do
+	local serverTimeStamps = serverData.timeStamps
+	for id, serverTime in serverTimeStamps do
 		bufferTracker.RegisterPacket(id, serverTime, playerTickRates[id] or Config.TICK_RATE)
 	end
 
 	local CFrames = serverData.CFrames
-	local snapshotTime = Networkables.EncodeTime(workspace:GetServerTimeNow())
 
-	for id, CFrame in CFrames do
+	for id, networkableCFrame in CFrames do
 		local entry = idMap[id]
 		if not entry then
 			continue
 		end
 
-		--since CFrames are received in the networkable format, I have to decode it to be actual CFrames. It is nicely done because of the roblox CFrame.new overload for quaternions.
-		--same applies on the server as well of course.
-		entry.snapshot:PushAt(snapshotTime, Networkables.DecodeCFrame(CFrame))
+		-- Use the server's timestamp for this specific player, not the current client time.
+		-- This preserves the timing information needed for accurate interpolation.
+		local serverTime = serverTimeStamps[id]
+		if not serverTime then
+			continue
+		end
+
+		-- Since CFrames are received in the networkable format, decode them to actual CFrames.
+		-- This is done efficiently using CFrame.new's quaternion overload.
+		entry.snapshot:PushAt(serverTime, Networkables.DecodeCFrame(networkableCFrame))
 	end
 end)
 
-local function PlayerAdded(player: Player, id: number)
-	if initializedPlayers[player] then
-		warn("Player already initialized", player)
+-- Set up character for replication (called when character loads)
+local function SetupCharacter(targetPlayer: Player, character: Model, id: number)
+	local entry = idMap[id]
+	if not entry then
 		return
 	end
 
-	if player == Players.LocalPlayer then
+	local humanoidRootPart = character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not humanoidRootPart then
+		return
+	end
+
+	-- For other players, we control their HRP position
+	if targetPlayer ~= player then
+		humanoidRootPart.Anchored = false
+	end
+
+	characters[targetPlayer] = character
+	entry.character = character
+
+	-- If custom characters are enabled and this is another player, create a custom rig
+	if Config.ENABLE_CUSTOM_CHARACTERS and targetPlayer ~= player then
+		if entry.customRig then
+			entry.customRig:Destroy()
+		end
+		local rig = ClientRig(targetPlayer)
+		entry.customRig = rig.Model
+		rig.Model.Name = `{targetPlayer.Name}_CustomRig`
+
+		-- Hide the original character since we're using a custom rig
+		for _, part in character:GetDescendants() do
+			if part:IsA("BasePart") then
+				part.Transparency = 1
+			end
+		end
+	end
+
+	-- Store initial CFrame
+	entry.lastCFrame = humanoidRootPart.CFrame
+
+	-- Listen for character removal (death/respawn)
+	local humanoid = character:FindFirstChild("Humanoid") :: Humanoid?
+	if humanoid then
+		humanoid.Died:Once(function()
+			-- Clean up custom rig on death
+			if entry.customRig then
+				entry.customRig:Destroy()
+				entry.customRig = nil
+			end
+		end)
+	end
+end
+
+-- Handle character removal (cleanup before respawn)
+local function OnCharacterRemoving(targetPlayer: Player, character: Model)
+	local id = playerIdMap[targetPlayer]
+	if not id then
+		return
+	end
+
+	local entry = idMap[id]
+	if not entry then
+		return
+	end
+
+	entry.character = nil
+	characters[targetPlayer] = nil
+
+	-- Clean up custom rig
+	if entry.customRig then
+		entry.customRig:Destroy()
+		entry.customRig = nil
+	end
+end
+
+-- Initialize a player (called when InitializePlayer event is received)
+local function PlayerAdded(targetPlayer: Player, id: number)
+	if initializedPlayers[targetPlayer] then
+		warn("Player already initialized", targetPlayer)
+		return
+	end
+
+	-- Track local player's network ID
+	if targetPlayer == player then
 		playerNetworkId = id
 	end
 
-	initializedPlayers[player] = true
+	initializedPlayers[targetPlayer] = true
+	playerIdMap[targetPlayer] = id
 
-	local registeredSnapshots = Snapshots.RegisterPlayer(player)
+	local registeredSnapshots = Snapshots.RegisterPlayer(targetPlayer)
 
 	local initialRenderTime = Networkables.EncodeTime(
 		workspace:GetServerTimeNow() - bufferTracker.GetBuffer(id, playerTickRates[id] or Config.TICK_RATE)
 	)
 
-	local character = player.Character or player.CharacterAdded:Wait()
-	local humanoidRootPart = character:WaitForChild("HumanoidRootPart") :: BasePart
-	humanoidRootPart.Anchored = false
-	characters[player] = character
-
-	local initialCFrame = CFrame.new(0, 4, 0)
-
-	if characters[player] and characters[player].PrimaryPart then
-		initialCFrame = (characters[player] :: any).PrimaryPart.CFrame
+	-- Wait for character to load
+	local character = targetPlayer.Character or targetPlayer.CharacterAdded:Wait()
+	local humanoidRootPart = character:WaitForChild("HumanoidRootPart", 10) :: BasePart?
+	if not humanoidRootPart then
+		warn("HumanoidRootPart not found for player", targetPlayer)
+		return
 	end
 
+	local initialCFrame = humanoidRootPart.CFrame
 	registeredSnapshots:PushAt(initialRenderTime, initialCFrame)
 
 	idMap[id] = {
 		snapshot = registeredSnapshots,
-		character = characters[player],
+		character = character,
+		customRig = nil,
 		lastCFrame = initialCFrame,
 	}
 	networkedCFrame = Networkables.MakeNetworkable(initialCFrame)
 
-	local humanoid = character:WaitForChild("Humanoid") :: Humanoid
+	-- Set up the character for replication
+	SetupCharacter(targetPlayer, character, id)
 
-	humanoid.Died:Connect(function()
-		initializedPlayers[player] = nil
+	-- Listen for character respawns
+	targetPlayer.CharacterAdded:Connect(function(newCharacter)
+		local hrp = newCharacter:WaitForChild("HumanoidRootPart", 10) :: BasePart?
+		if hrp then
+			SetupCharacter(targetPlayer, newCharacter, id)
+		end
+	end)
+
+	targetPlayer.CharacterRemoving:Connect(function(removingCharacter)
+		OnCharacterRemoving(targetPlayer, removingCharacter)
 	end)
 end
 
-Events.InitializePlayer.On(function(data)
-	local playerInstance = Players[data.player]
+-- Clean up when a player leaves
+local function PlayerRemoved(leavingPlayer: Player)
+	local id = playerIdMap[leavingPlayer]
+	if not id then
+		return
+	end
 
+	local entry = idMap[id]
+	if entry then
+		-- Clean up snapshot
+		if entry.snapshot then
+			entry.snapshot:Destroy()
+		end
+
+		-- Clean up custom rig
+		if entry.customRig then
+			entry.customRig:Destroy()
+		end
+
+		idMap[id] = nil
+	end
+
+	-- Clean up tracking maps
+	playerIdMap[leavingPlayer] = nil
+	initializedPlayers[leavingPlayer] = nil
+	characters[leavingPlayer] = nil
+	playerTickRates[id] = nil
+
+	-- Clean up snapshots module
+	Snapshots.DeregisterPlayer(leavingPlayer)
+end
+
+-- Handle InitializePlayer event (new player joined)
+Events.InitializePlayer.On(function(data)
+	local playerInstance = Players:FindFirstChild(data.player) :: Player?
 	if playerInstance then
 		PlayerAdded(playerInstance, data.id)
 	end
 end)
 
+-- Handle InitializeExistingPlayers event (received when we join)
 Events.InitializeExistingPlayers.On(function(data)
 	for _, playerData in data do
-		local playerInstance = Players[playerData.player]
-
+		local playerInstance = Players:FindFirstChild(playerData.player) :: Player?
 		if playerInstance then
 			PlayerAdded(playerInstance, playerData.id)
 		end
 	end
 end)
 
+-- Listen for players leaving
+Players.PlayerRemoving:Connect(PlayerRemoved)
+
+-- Track last sent data for movement detection
 local lastSent = os.clock()
 local lastSentCFrame = CFrame.new()
 
+-- Render loop: interpolate and apply CFrames to other players
 RunService.PreRender:Connect(function(deltaTime: number)
-	--The target render time is what we will be aiming for - by retrieving the dynamic interpolation buffer and subtracting it, we can pretty accurately reflect the actual state at the world timestamp.
 	local globalServerTime = workspace:GetServerTimeNow()
 
-	for id, data in idMap do
-		if not data.character or data.character == player.Character then
+	for id, entry in idMap do
+		-- Skip local player - we don't interpolate ourselves
+		if entry.character == player.Character then
 			continue
 		end
 
-		local HRP = data.character:FindFirstChild("HumanoidRootPart")
+		-- Determine which model to move (custom rig or actual character)
+		local targetModel = if Config.ENABLE_CUSTOM_CHARACTERS and entry.customRig
+			then entry.customRig
+			else entry.character
+
+		if not targetModel then
+			continue
+		end
+
+		local HRP = targetModel:FindFirstChild("HumanoidRootPart")
 		if not HRP or not HRP:IsA("BasePart") then
 			continue
 		end
 
-		--GetBuffer returns the interpolation buffer, which is the length of the buffer + your latency. The latency is the remote latency, but the buffer time itself accounts for the varying latency, packet loss, delayed packets - and smooths it out.
-		--snapshot timestamps are attached by the server, and the interpolation actually needs to start it from where the client receives it
-		--tldr, GetBuffer will by minimum return time - latency in a perfect world scenario
-		--in a game with network variations, the formula becomes time - (latency + deviationMargin + recoveryMargin)
-
+		-- Calculate the target render time using the dynamic interpolation buffer.
+		-- GetBuffer returns latency + deviationMargin + recoveryMargin for smooth playback.
 		local targetRenderTime = Networkables.EncodeTime(
 			globalServerTime - bufferTracker.GetBuffer(id, playerTickRates[id] or Config.TICK_RATE)
 		)
 
-		local targetCFrame = data.snapshot:GetAt(targetRenderTime)
+		local targetCFrame = entry.snapshot:GetAt(targetRenderTime)
 		if targetCFrame then
-			data.lastCFrame = targetCFrame
+			entry.lastCFrame = targetCFrame
 
-			-- make sure it isn't welded to anything else (e.g. being carried)
+			-- Only move if not welded to something else (e.g., being carried)
 			if HRP.AssemblyRootPart == HRP then
-				HRP.CFrame = data.lastCFrame :: CFrame
+				-- Apply with smoothing if configured
+				if Config.RENDER_LERP_FACTOR > 0 then
+					local alpha = math.min(deltaTime * Config.RENDER_LERP_FACTOR, 1)
+					HRP.CFrame = HRP.CFrame:Lerp(targetCFrame, alpha)
+				else
+					HRP.CFrame = targetCFrame
+				end
 			end
 		end
 	end
 end)
 
+-- Send loop: transmit local player's CFrame to server
 RunService.PostSimulation:Connect(function()
 	if os.clock() - lastSent < (playerTickRates[playerNetworkId] or Config.TICK_RATE) then
 		return
@@ -169,31 +315,64 @@ RunService.PostSimulation:Connect(function()
 	end
 
 	local currentCFrame = HRP.CFrame
-	local changed = vector.magnitude(lastSentCFrame.Position - currentCFrame.Position :: any) >= 0.1
-		or not lastSentCFrame.Rotation:FuzzyEq(currentCFrame.Rotation :: any, 0.1)
+
+	-- Check if player moved enough to warrant sending an update
+	local positionChanged = (lastSentCFrame.Position - currentCFrame.Position).Magnitude >= 0.1
+	local rotationChanged = not lastSentCFrame.Rotation:FuzzyEq(currentCFrame.Rotation, 0.1)
+	local changed = positionChanged or rotationChanged
 
 	lastSentCFrame = currentCFrame
 
-	-- CFrames need to be made networkable. I am currently sending them as position: Vector3, rotation: {x, y, z} (omitting w because it can be calculated by x,y,z)
-	-- this allows for much nicer compression since I am using quaternions
-	-- currently sends CFrame even if player did not move due to nature of dynamic interpolation buffer (may change in the future when I think of a method)
+	-- Send networkable CFrame (nil if no movement to save bandwidth)
 	local networkable = if changed then Networkables.MakeNetworkable(currentCFrame) else nil :: any
 	Events.ClientReplicateCFrame.Fire({
 		timeStamp = Networkables.EncodeTime(workspace:GetServerTimeNow()),
-		cframe = networkable,
+		CFrame = networkable,
 	})
 end)
 
+-- Public API for debugger and other modules
 return {
 	idMap = idMap,
+	playerIdMap = playerIdMap,
 	playerTickRates = playerTickRates,
 	BufferTracker = bufferTracker,
 
-	GetAllNetworkIds = function()
+	-- Get all currently tracked network IDs
+	GetAllNetworkIds = function(): { number }
 		local ids = {}
 		for id, _ in idMap do
 			table.insert(ids, id)
 		end
 		return ids
+	end,
+
+	-- Get the local player's network ID
+	GetLocalNetworkId = function(): number
+		return playerNetworkId
+	end,
+
+	-- Get a player's entry by their network ID
+	GetPlayerEntry = function(id: number): PlayerEntry?
+		return idMap[id]
+	end,
+
+	-- Get the interpolated CFrame for a player at a specific time
+	GetCFrameAt = function(id: number, time: number): CFrame?
+		local entry = idMap[id]
+		if not entry then
+			return nil
+		end
+		return entry.snapshot:GetAt(time)
+	end,
+
+	-- Get the latest CFrame for a player
+	GetLatestCFrame = function(id: number): CFrame?
+		local entry = idMap[id]
+		if not entry then
+			return nil
+		end
+		local latest = entry.snapshot:GetLatest()
+		return if latest then latest.CFrame else nil
 	end,
 }
